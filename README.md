@@ -1,6 +1,7 @@
 # PacketLoss Monitor
 
 An Android floating HUD utility for real-time monitoring of per-app UDP/TCP packet rates, drops, live ping, EWMA jitter, and server health grading.
+changes: single-app picker, Root (iptables) + Non-Root (Local VPN) modes, sustained-traffic IP filtering, live HUD ping/jitter circle, per-game COPY IPs (with the minSamples = 10 threshold), system-bar insets, and the SYSTEM_ALERT_WINDOW / BadTokenException service guard
 
 ## Features
 - **Live Floating Overlay:** Minimal monospace HUD showing ping, packet drops, server health verdict, and upload/download packet & KB/s rates.
@@ -22,7 +23,8 @@ An Android floating HUD utility for real-time monitoring of per-app UDP/TCP pack
 
 ## screeenshots
 <img width="1816" height="1436" alt="IMG_20261223_223719" src="https://github.com/user-attachments/assets/7f2c4db0-9d41-48b9-b8e8-c0f4fd57dca0" />
-<img width="1436" height="1320" alt="IMG_20261223_220751" src="https://github.com/user-attachments/assets/18522e22-895f-4d5b-96a3-c618f21e1c6a" />
+<img width="1440" height="3168" alt="Screenshot_20261224_134640" src="https://github.com/user-attachments/assets/18aa70ee-2892-4d52-9da9-695cf0ca713d" />
+
 
 
 
