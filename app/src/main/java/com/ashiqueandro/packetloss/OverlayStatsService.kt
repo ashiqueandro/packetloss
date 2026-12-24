@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
 import android.view.WindowManager
@@ -42,20 +43,33 @@ class OverlayStatsService : VpnService() {
     companion object {
         private const val TAG = "PacketMonitor"
         const val ACTION_STOP = "com.ashiqueandro.packetloss.STOP_MONITOR"
+        const val ACTION_RELOAD_APPS = "com.ashiqueandro.packetloss.RELOAD_APPS"
         const val EXTRA_USE_ROOT = "extra_use_root"
+        private const val BLOCK_TTL_MS = 60_000L
+        private const val MIN_SERVER_PACKETS = 25L
+        private const val MIN_SERVER_BYTES = 8_192L
+        private const val CANDIDATE_WINDOW_MS = 8_000L
     }
+
+    private data class CandidateTraffic(
+        var packets: Long = 0L,
+        var bytes: Long = 0L,
+        var lastSeenAt: Long = 0L
+    )
 
     private lateinit var windowManager: WindowManager
     private lateinit var hudView: TextView
 
     @Volatile
     private var isRunning = false
+    @Volatile
+    private var reloadRequested = false
     private var useRootMode = true
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // Shared HUD & Ping/Jitter state
     private var lastGradedIp = ""
-    private val blockedIps = HashSet<String>()
+    private val blockedIps = HashMap<String, Long>()
     private var lowTrafficStreak = 0
     private var serverVerdict = "LOBBY"
     private var serverVerdictColor = Color.LTGRAY
@@ -81,6 +95,10 @@ class OverlayStatsService : VpnService() {
     private val vpnDrops = AtomicLong(0)
     @Volatile
     private var vpnLockedServerIp = ""
+    @Volatile
+    private var lastActiveIpSeenAt = 0L
+    private val ipTrafficStats = ConcurrentHashMap<String, CandidateTraffic>()
+    private val verifiedServerIps = ConcurrentHashMap.newKeySet<String>()
     private val udpSessions = ConcurrentHashMap<String, UdpSession>()
     private val tcpSessions = ConcurrentHashMap<String, TcpSession>()
 
@@ -91,11 +109,17 @@ class OverlayStatsService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopEverything()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopEverything()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_RELOAD_APPS -> {
+                handleReloadApps(intent)
+                return START_NOT_STICKY
+            }
         }
         if (!isRunning) {
             val prefs = getSharedPreferences("packet_monitor_prefs", Context.MODE_PRIVATE)
@@ -109,6 +133,45 @@ class OverlayStatsService : VpnService() {
         return START_NOT_STICKY
     }
 
+    private fun handleReloadApps(intent: Intent) {
+        val prefs = getSharedPreferences("packet_monitor_prefs", Context.MODE_PRIVATE)
+        val requestedRoot = intent.getBooleanExtra(EXTRA_USE_ROOT, prefs.getBoolean("use_root_mode", useRootMode))
+        val pkgs = prefs.getStringSet("selected_packages", emptySet()) ?: emptySet()
+
+        if (lastGradedIp.isNotEmpty()) {
+            IpHistoryStore.finalizeIp(this, lastGradedIp, getActiveGameName())
+        }
+        lastGradedIp = ""
+        vpnLockedServerIp = ""
+        lastActiveIpSeenAt = 0L
+        ipTrafficStats.clear()
+        verifiedServerIps.clear()
+        prevPingVal = null
+        liveJitter = 0.0
+        lowTrafficStreak = 0
+
+        if (pkgs.isEmpty()) {
+            stopEverything()
+            updateHud("No app selected", Color.YELLOW)
+            return
+        }
+
+        if (!isRunning) {
+            useRootMode = requestedRoot
+            if (useRootMode) startRootPollingThread() else startLocalVpnAndMonitor()
+            return
+        }
+
+        if (useRootMode && requestedRoot) {
+            reloadRequested = true
+            updateHud("Reloading monitored app...", Color.CYAN)
+        } else {
+            stopVpnResourcesOnly()
+            useRootMode = requestedRoot
+            if (useRootMode) startRootPollingThread() else startLocalVpnAndMonitor()
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? {
         return super.onBind(intent)
     }
@@ -118,6 +181,15 @@ class OverlayStatsService : VpnService() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         super.onRevoke()
+    }
+
+    private fun isIpBlocked(ip: String): Boolean {
+        val ts = blockedIps[ip] ?: return false
+        if (System.currentTimeMillis() - ts > BLOCK_TTL_MS) {
+            blockedIps.remove(ip)
+            return false
+        }
+        return true
     }
 
     private fun startForegroundNotification() {
@@ -139,6 +211,12 @@ class OverlayStatsService : VpnService() {
     }
 
     private fun setupFloatingHud() {
+        if (!Settings.canDrawOverlays(this)) {
+            Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted; skipping HUD")
+            stopSelf()
+            return
+        }
+
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
         hudView = TextView(this).apply {
@@ -165,7 +243,12 @@ class OverlayStatsService : VpnService() {
             y = 78
         }
 
-        windowManager.addView(hudView, params)
+        try {
+            windowManager.addView(hudView, params)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to add HUD overlay", e)
+            stopSelf()
+        }
     }
 
     // =========================================================================
@@ -173,35 +256,40 @@ class OverlayStatsService : VpnService() {
     // =========================================================================
     private fun startRootPollingThread() {
         isRunning = true
+        reloadRequested = false
         Thread {
             try {
-                val prefs = getSharedPreferences("packet_monitor_prefs", Context.MODE_PRIVATE)
-                val packages = prefs.getStringSet("selected_packages", setOf("com.pubg.imobile")) ?: emptySet()
-
-                activeUids = packages.mapNotNull { pkg ->
-                    try {
-                        packageManager.getApplicationInfo(pkg, 0).uid.toString()
-                    } catch (_: Exception) {
-                        null
-                    }
-                }.distinct()
-
-                if (activeUids.isEmpty()) {
-                    updateHud("No valid apps selected", Color.YELLOW)
-                    return@Thread
-                }
-
                 rootProcess = Runtime.getRuntime().exec(arrayOf("su", "-mm"))
                 rootOut = DataOutputStream(rootProcess!!.outputStream)
                 rootIn = BufferedReader(InputStreamReader(rootProcess!!.inputStream))
 
-                cleanIptablesRules()
-                for (uid in activeUids) {
-                    execRootCmd("iptables -t mangle -A OUTPUT -p udp -m owner --uid-owner $uid -j CONNMARK --set-mark 0x10")
+                fun applyRootRules(): Boolean {
+                    val prefs = getSharedPreferences("packet_monitor_prefs", Context.MODE_PRIVATE)
+                    val pkg = prefs.getStringSet("selected_packages", setOf("com.pubg.imobile"))?.firstOrNull()
+                    cleanIptablesRules()
+                    activeUids = listOfNotNull(pkg).mapNotNull { name ->
+                        try {
+                            packageManager.getApplicationInfo(name, 0).uid.toString()
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }.distinct()
+
+                    if (activeUids.isEmpty()) {
+                        updateHud("No valid app selected", Color.YELLOW)
+                        return false
+                    }
+
+                    for (uid in activeUids) {
+                        execRootCmd("iptables -t mangle -A OUTPUT -p udp -m owner --uid-owner $uid -j CONNMARK --set-mark 0x10")
+                    }
+                    execRootCmd("iptables -t mangle -A OUTPUT -p udp -m connmark --mark 0x10")
+                    execRootCmd("iptables -t mangle -A INPUT -p udp -m connmark --mark 0x10")
+                    execRootCmd("iptables -t mangle -A OUTPUT -p udp -m connmark --mark 0x10 -m limit --limit 2/sec -j LOG --log-prefix \"BGMI_UDP: \"")
+                    return true
                 }
-                execRootCmd("iptables -t mangle -A OUTPUT -p udp -m connmark --mark 0x10")
-                execRootCmd("iptables -t mangle -A INPUT -p udp -m connmark --mark 0x10")
-                execRootCmd("iptables -t mangle -A OUTPUT -p udp -m connmark --mark 0x10 -m limit --limit 2/sec -j LOG --log-prefix \"BGMI_UDP: \"")
+
+                if (!applyRootRules()) return@Thread
 
                 var prevTxP = 0L
                 var prevTxB = 0L
@@ -211,6 +299,15 @@ class OverlayStatsService : VpnService() {
                 var firstSample = true
 
                 while (isRunning) {
+                    if (reloadRequested) {
+                        reloadRequested = false
+                        if (!applyRootRules()) break
+                        prevTxP = 0L; prevTxB = 0L; prevRxP = 0L; prevRxB = 0L; prevDrops = 0L
+                        firstSample = true
+                        Thread.sleep(500)
+                        continue
+                    }
+
                     val txRaw = execRootCmd("iptables -t mangle -L OUTPUT -v -n -x | grep '0x10' | grep -v 'LOG' | tail -n 1")
                     val rxRaw = execRootCmd("iptables -t mangle -L INPUT -v -n -x | grep '0x10' | tail -n 1")
 
@@ -231,13 +328,10 @@ class OverlayStatsService : VpnService() {
                             val dRxKb = (rxB - prevRxB).coerceAtLeast(0) / 1024.0
                             val dDrops = (drops - prevDrops).coerceAtLeast(0)
 
-                            // Keep locked IP if already grading/pinging a valid non-blocked IP
-                            val serverIp = if (lastGradedIp.isNotEmpty() && !blockedIps.contains(lastGradedIp)) {
-                                lastGradedIp
-                            } else if (dTxP > 15 || dRxP > 15) {
-                                findActiveServerIpReliable()
+                            val serverIp = if (dTxP > 15 || dRxP > 15) {
+                                findActiveServerIpReliable().ifEmpty { lastGradedIp }
                             } else {
-                                ""
+                                lastGradedIp
                             }
                             processTickStats(serverIp, dTxP, dTxKb, dRxP, dRxKb, dDrops, isRoot = true)
                         }
@@ -260,10 +354,10 @@ class OverlayStatsService : VpnService() {
     // =========================================================================
     private fun startLocalVpnAndMonitor() {
         val prefs = getSharedPreferences("packet_monitor_prefs", Context.MODE_PRIVATE)
-        val packages = prefs.getStringSet("selected_packages", setOf("com.pubg.imobile")) ?: emptySet()
+        val pkg = prefs.getStringSet("selected_packages", setOf("com.pubg.imobile"))?.firstOrNull()
 
-        if (packages.isEmpty()) {
-            updateHud("No valid apps selected", Color.YELLOW)
+        if (pkg.isNullOrBlank()) {
+            updateHud("No valid app selected", Color.YELLOW)
             stopSelf()
             return
         }
@@ -276,11 +370,9 @@ class OverlayStatsService : VpnService() {
             .addDnsServer("1.1.1.1")
             .setMtu(1500)
 
-        for (pkg in packages) {
-            try {
-                builder.addAllowedApplication(pkg)
-            } catch (_: Exception) {}
-        }
+        try {
+            builder.addAllowedApplication(pkg)
+        } catch (_: Exception) {}
 
         vpnInterface = builder.establish()
         if (vpnInterface == null) {
@@ -339,10 +431,42 @@ class OverlayStatsService : VpnService() {
                                 if (dstPort != 53) {
                                     vpnTxPkts.incrementAndGet()
                                     vpnTxBytes.addAndGet(len.toLong())
-                                    // Lock onto the first active non-blocked match IP; never ping-pong between two IPs
-                                    if (!isIgnoredIp(dstIp) && dstPort != 443 && !blockedIps.contains(dstIp)) {
-                                        if (vpnLockedServerIp.isEmpty() || blockedIps.contains(vpnLockedServerIp)) {
+                                    if (!isIgnoredIp(dstIp) && dstPort != 443 && !isIpBlocked(dstIp)) {
+                                        val now = System.currentTimeMillis()
+                                        val stat = ipTrafficStats.compute(dstIp) { _, existing ->
+                                            val cur = if (existing == null || now - existing.lastSeenAt > CANDIDATE_WINDOW_MS) {
+                                                CandidateTraffic()
+                                            } else {
+                                                existing
+                                            }
+                                            cur.packets += 1L
+                                            cur.bytes += len.toLong()
+                                            cur.lastSeenAt = now
+                                            cur
+                                        }!!
+
+                                        val meetsServerThreshold =
+                                            stat.packets >= MIN_SERVER_PACKETS || stat.bytes >= MIN_SERVER_BYTES
+
+                                        if (meetsServerThreshold) {
+                                            verifiedServerIps.add(dstIp)
+                                        }
+
+                                        val currentLockStats = ipTrafficStats[vpnLockedServerIp]
+                                        val currentLockExpired = currentLockStats == null ||
+                                                now - currentLockStats.lastSeenAt > CANDIDATE_WINDOW_MS
+
+                                        if (meetsServerThreshold && (
+                                                    vpnLockedServerIp.isEmpty() ||
+                                                            isIpBlocked(vpnLockedServerIp) ||
+                                                            currentLockExpired ||
+                                                            (dstIp != vpnLockedServerIp && stat.bytes > (currentLockStats.bytes * 1.5).toLong())
+                                                    )
+                                        ) {
                                             vpnLockedServerIp = dstIp
+                                            lastActiveIpSeenAt = now
+                                        } else if (dstIp == vpnLockedServerIp) {
+                                            lastActiveIpSeenAt = now
                                         }
                                     }
                                 }
@@ -417,12 +541,19 @@ class OverlayStatsService : VpnService() {
     ) {
         if (!isRunning) return
 
-        // Require 5 consecutive seconds of low traffic before returning to LOBBY
+        val activeGame = getActiveGameName()
+
         if (dTxP <= 10 && dRxP <= 10) {
             lowTrafficStreak++
             if (lowTrafficStreak >= 5) {
+                if (lastGradedIp.isNotEmpty()) {
+                    IpHistoryStore.finalizeIp(this, lastGradedIp, activeGame)
+                }
                 lastGradedIp = ""
                 vpnLockedServerIp = ""
+                lastActiveIpSeenAt = 0L
+                ipTrafficStats.clear()
+                verifiedServerIps.clear()
                 blockedIps.clear()
                 prevPingVal = null
                 liveJitter = 0.0
@@ -431,21 +562,25 @@ class OverlayStatsService : VpnService() {
             }
         } else {
             lowTrafficStreak = 0
-            if (serverIp.isNotEmpty() && serverIp != lastGradedIp && !blockedIps.contains(serverIp)) {
+            if (serverIp.isNotEmpty() && serverIp != lastGradedIp && !isIpBlocked(serverIp)) {
+                if (lastGradedIp.isNotEmpty()) {
+                    IpHistoryStore.finalizeIp(this, lastGradedIp, activeGame)
+                }
                 lastGradedIp = serverIp
                 prevPingVal = null
                 liveJitter = 0.0
                 updateHud("Testing server $serverIp...", Color.CYAN)
-                gradeMatchServer(serverIp, isRoot)
+                gradeMatchServer(serverIp, isRoot, activeGame, dTxP, dRxP, dTxKb, dRxKb)
             }
         }
 
-        val pingMs = if (lastGradedIp.isNotEmpty() && !blockedIps.contains(lastGradedIp) && !serverVerdict.startsWith("ICMP BLOCKED")) {
+        val targetIp = serverIp.ifEmpty { lastGradedIp }
+        val pingMs = if (targetIp.isNotEmpty() && !isIpBlocked(targetIp)) {
             if (isRoot) {
-                val pingOut = execRootCmd("ping -c 1 -W 1 -s 54 $lastGradedIp 2>/dev/null | grep 'time='")
+                val pingOut = execRootCmd("ping -c 1 -W 1 -s 54 $targetIp 2>/dev/null | grep 'time='")
                 Regex("time=([0-9.]+)").find(pingOut)?.groupValues?.get(1) ?: "--"
             } else {
-                runSinglePingNonRoot(lastGradedIp)
+                runSinglePingNonRoot(targetIp)
             }
         } else {
             "--"
@@ -459,11 +594,11 @@ class OverlayStatsService : VpnService() {
                 liveJitter = (0.65 * instantDelta) + (0.35 * liveJitter)
 
                 when {
-                    curPing > 55.0 || liveJitter > 8.0 -> {
+                    curPing > 60.0 || liveJitter > 8.0 -> {
                         serverVerdict = String.format(Locale.US, "BAD SERVER/ISP (%.1fms jit)", liveJitter)
                         serverVerdictColor = Color.parseColor("#FF6B6B")
                     }
-                    curPing > 42.0 || liveJitter > 4.0 -> {
+                    curPing > 50.0 || liveJitter > 3.0 -> {
                         serverVerdict = String.format(Locale.US, "FAIR SERVER/ISP (%.1fms jit)", liveJitter)
                         serverVerdictColor = Color.YELLOW
                     }
@@ -474,26 +609,65 @@ class OverlayStatsService : VpnService() {
                 }
             }
             prevPingVal = curPing
+
+            val recordedStatus = when {
+                serverVerdict.startsWith("BAD") -> IpHistoryStore.Status.BAD
+                serverVerdict.startsWith("FAIR") -> IpHistoryStore.Status.FAIR
+                serverVerdict.startsWith("GOOD") -> IpHistoryStore.Status.GOOD
+                else -> null
+            }
+            val isActualServerFlow = if (isRoot) {
+                (dTxP + dRxP) >= MIN_SERVER_PACKETS || (dTxKb + dRxKb) >= (MIN_SERVER_BYTES / 1024.0)
+            } else {
+                verifiedServerIps.contains(targetIp)
+            }
+            if (recordedStatus != null && targetIp.isNotEmpty() && isActualServerFlow) {
+                IpHistoryStore.recordSample(this, targetIp, recordedStatus, gameName = activeGame)
+            }
+        }
+
+        val (circle, liveCircleColor) = when {
+            curPing == null -> "⚪" to Color.LTGRAY
+            curPing > 60.0 || liveJitter > 8.0 -> "🔴" to Color.parseColor("#FF6B6B")
+            curPing > 50.0 || liveJitter > 3.0 -> "🟡" to Color.YELLOW
+            else -> "🟢" to Color.parseColor("#69F0AE")
         }
 
         val text = String.format(
             Locale.US,
-            "Ping: %s ms | Drops: %d\n%s\n↓ %.2f KB/s | %d Pkts/s\n↑ %.2f KB/s | %d Pkts/s",
-            pingMs, dDrops, serverVerdict, dRxKb, dRxP, dTxKb, dTxP
+            "%s Ping: %s ms | Drops: %d\n%s\n↓ %.2f KB/s | %d Pkts/s\n↑ %.2f KB/s | %d Pkts/s",
+            circle, pingMs, dDrops, serverVerdict, dRxKb, dRxP, dTxKb, dTxP
         )
 
         val color = when {
             dDrops > 0 -> Color.RED
             dTxP > 10 && dRxP < 12 -> Color.YELLOW
-            serverVerdict.startsWith("BAD") -> Color.parseColor("#FF6B6B")
-            serverVerdict.startsWith("FAIR") -> Color.YELLOW
-            serverVerdict.startsWith("GOOD") -> Color.parseColor("#69F0AE")
+            curPing != null -> liveCircleColor
             else -> serverVerdictColor
         }
         updateHud(text, color)
     }
 
-    private fun gradeMatchServer(ip: String, isRoot: Boolean) {
+    private fun getActiveGameName(): String {
+        val prefs = getSharedPreferences("packet_monitor_prefs", Context.MODE_PRIVATE)
+        val pkg = prefs.getStringSet("selected_packages", setOf("com.pubg.imobile"))?.firstOrNull()
+            ?: return "Unknown Game"
+        return try {
+            packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+        } catch (_: Exception) {
+            pkg
+        }
+    }
+
+    private fun gradeMatchServer(
+        ip: String,
+        isRoot: Boolean,
+        activeGame: String,
+        dTxP: Long = 0L,
+        dRxP: Long = 0L,
+        dTxKb: Double = 0.0,
+        dRxKb: Double = 0.0
+    ) {
         val out = if (isRoot) {
             execRootCmd("ping -i 0.02 -c 20 -W 1 -s 54 $ip 2>/dev/null")
         } else {
@@ -515,29 +689,41 @@ class OverlayStatsService : VpnService() {
         val jitter = rttMatch?.groupValues?.get(4)?.toDoubleOrNull()
 
         if (loss == 100 || avg == null || jitter == null) {
-            blockedIps.add(ip)
-            vpnLockedServerIp = ""
-            lastGradedIp = ""
+            blockedIps[ip] = System.currentTimeMillis()
+            if (vpnLockedServerIp == ip) vpnLockedServerIp = ""
             serverVerdict = "ICMP BLOCKED ($ip)"
             serverVerdictColor = Color.LTGRAY
             return
         }
 
+        blockedIps.remove(ip)
         liveJitter = jitter
 
-        when {
-            loss > 0 || avg > 55.0 || jitter > 8.0 -> {
+        val status = when {
+            loss > 0 || avg > 60.0 || jitter > 8.0 -> {
                 serverVerdict = String.format(Locale.US, "BAD SERVER/ISP (%.1fms jit | %d%% loss)", jitter, loss)
                 serverVerdictColor = Color.parseColor("#FF6B6B")
+                IpHistoryStore.Status.BAD
             }
-            avg > 42.0 || jitter > 4.0 -> {
+            avg > 50.0 || jitter > 3.0 -> {
                 serverVerdict = String.format(Locale.US, "FAIR SERVER/ISP (%.1fms jit)", jitter)
                 serverVerdictColor = Color.YELLOW
+                IpHistoryStore.Status.FAIR
             }
             else -> {
                 serverVerdict = String.format(Locale.US, "GOOD SERVER/ISP (%.1fms jit)", jitter)
                 serverVerdictColor = Color.parseColor("#69F0AE")
+                IpHistoryStore.Status.GOOD
             }
+        }
+
+        val isActualServerFlow = if (isRoot) {
+            (dTxP + dRxP) >= MIN_SERVER_PACKETS || (dTxKb + dRxKb) >= (MIN_SERVER_BYTES / 1024.0)
+        } else {
+            verifiedServerIps.contains(ip)
+        }
+        if (isActualServerFlow) {
+            IpHistoryStore.recordSample(this, ip, status, gameName = activeGame)
         }
     }
 
@@ -560,7 +746,7 @@ class OverlayStatsService : VpnService() {
         val dmesgMatches = Regex("DST=([0-9.]+)").findAll(dmesgOut).toList()
         for (m in dmesgMatches.asReversed()) {
             val ip = m.groupValues[1]
-            if (!isIgnoredIp(ip) && !blockedIps.contains(ip)) return ip
+            if (!isIgnoredIp(ip) && !isIpBlocked(ip)) return ip
         }
 
         val ctOut = execRootCmd(
@@ -571,8 +757,8 @@ class OverlayStatsService : VpnService() {
             val match = Regex("src=([0-9.]+)\\s+dst=([0-9.]+)").find(line) ?: continue
             val dstIp = match.groupValues[2]
             val srcIp = match.groupValues[1]
-            if (!isIgnoredIp(dstIp) && !blockedIps.contains(dstIp)) return dstIp
-            if (!isIgnoredIp(srcIp) && !blockedIps.contains(srcIp)) return srcIp
+            if (!isIgnoredIp(dstIp) && !isIpBlocked(dstIp)) return dstIp
+            if (!isIgnoredIp(srcIp) && !isIpBlocked(srcIp)) return srcIp
         }
         return ""
     }
@@ -893,18 +1079,15 @@ class OverlayStatsService : VpnService() {
 
     private fun updateHud(text: String, color: Int) {
         mainHandler.post {
-            if (::hudView.isInitialized) {
+            if (::hudView.isInitialized && hudView.isAttachedToWindow) {
                 hudView.text = text
                 hudView.setTextColor(color)
             }
         }
     }
 
-    private fun stopEverything() {
-        if (!isRunning && vpnInterface == null) return
-        Log.i(TAG, "stopEverything() tearing down VPN & Overlay")
+    private fun stopVpnResourcesOnly() {
         isRunning = false
-
         try { tunInStream?.close() } catch (_: Exception) {}
         try { tunOutStream?.close() } catch (_: Exception) {}
         try {
@@ -920,6 +1103,15 @@ class OverlayStatsService : VpnService() {
             tunWriteQueue.clear()
             vpnExecutor?.shutdownNow()
         } catch (_: Exception) {}
+    }
+
+    private fun stopEverything() {
+        if (!isRunning && vpnInterface == null && rootProcess == null) return
+        Log.i(TAG, "stopEverything() tearing down VPN & Overlay")
+        if (lastGradedIp.isNotEmpty()) {
+            IpHistoryStore.finalizeIp(this, lastGradedIp, getActiveGameName())
+        }
+        stopVpnResourcesOnly()
 
         try {
             if (useRootMode) {
@@ -927,13 +1119,18 @@ class OverlayStatsService : VpnService() {
                 rootOut?.writeBytes("exit\n")
                 rootOut?.flush()
                 rootProcess?.destroy()
+                rootOut?.close()
+                rootIn?.close()
+                rootProcess = null
+                rootOut = null
+                rootIn = null
             }
         } catch (_: Exception) {}
     }
 
     override fun onDestroy() {
         stopEverything()
-        if (::hudView.isInitialized) {
+        if (::hudView.isInitialized && hudView.isAttachedToWindow) {
             try {
                 windowManager.removeView(hudView)
             } catch (_: Exception) {}
